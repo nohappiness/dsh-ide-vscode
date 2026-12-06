@@ -94,11 +94,29 @@ dsh plugin --profile desktop add dsh-ide-vscode
 ## 安全边界
 
 - 所有路径都相对根目录解析，**越出根目录一律 403**（`..` 跳出去、绝对路径都拦）
-- 只接受回环地址（`127.0.0.1` / `::1`）的请求；写操作如果带 `Origin`，还要求它与 `Host` 同源，否则 403
+- 请求的 `Host` 必须是这个实例自己的名字：回环（`localhost`、`127.0.0.1` / `::1`）、DSH 实际监听的绑定地址、启动时用 `--trusted-host` 声明的域名（另可用 `DSH_IDE_TRUSTED_HOSTS` 追加）；带 `Origin` 的请求还要求它与 `Host` 同源，`Sec-Fetch-Site: cross-site` 一律 403。因此局域网 IP 和反代域名都能正常用，而第三方页面拿别人的域名指过来仍然被拦（DNS rebinding）
 - `node_modules`、`.git`、`.pnpm-store` 等目录拒绝写入 / 新建 / 删除
 - 名称校验：空名、`.`、`..`、Windows 非法字符、保留名（CON / PRN / AUX / …）、超过 200 字符一律拒绝
 - 读单文件上限 2 MB、单张图上限 64 MB，写上限 8 MB，单目录最多列 5000 项，压缩包最多列 1000 项
 - 解压 / 打包调系统自带的 `tar`，命令带 5 分钟超时；解压出来的东西只落在工作区根目录内
+
+## 局域网 / 反向代理访问
+
+面板跑在 DSH 的 web 服务上，所以它认的地址跟着 DSH 的启动方式走：
+
+- **直接用 IP**：`dsh web --host 192.168.1.20 --port 3080`，浏览器开 `http://192.168.1.20:3080`。监听地址本身就是被信任的名字，不需要额外配置。
+- **走反向代理**：`--trusted-host` 声明浏览器看到的域名，可重复：
+
+  ```bash
+  dsh web --host 127.0.0.1 --port 3080 \
+    --public-url https://chat.example.com/ \
+    --trusted-host chat.example.com
+  ```
+
+  反代要把原始 `Host` 传进来（nginx：`proxy_set_header Host $host;`），否则插件看到的还是回环名字，写操作的同源校验会对不上。
+- `--public-url` **只决定打印/打开的地址，不授予信任**，和 DSH 自己的规则一致；要放行某个域名请用 `--trusted-host`。
+- 还想额外的白名单（或代理改写了 `Host`）：`DSH_IDE_TRUSTED_HOSTS=ops.example,10.0.0.5:3080`，逗号/空格分隔，带端口的条目只匹配那个端口。
+- 想回到旧行为（只接受回环来源）：`DSH_IDE_STRICT_LOCAL=1`。
 
 ## 兼容性
 
@@ -157,7 +175,7 @@ MIT
 - Everything else stays platform-agnostic: paths go through Node's `path`, the API speaks `/`-separated relative paths, and no Windows separators are hard-coded.
 - **`Ctrl+D`** (`⌘D` on macOS, `Ctrl+Alt+D` in the browser build) opens the panel from anywhere; when the editor has focus the same keys still duplicate the current line.
 - Install from the plugin market or `dsh plugin --profile desktop add dsh-ide-vscode`, then **restart DSH** (new bundles are only read at startup).
-- The host half adds 15 local routes under `/api/ide-vscode` behind a loopback + same-origin gate, because DSH's built-in `workspaceFiles` service is read-only.
+- The host half adds 15 local routes under `/api/ide-vscode` behind a Host + Origin gate, because DSH's built-in `workspaceFiles` service is read-only. The gate accepts the names this deployment actually answers to — loopback, the listener's own bind address, and every authority declared with `--trusted-host` (plus `DSH_IDE_TRUSTED_HOSTS`) — so a LAN address or a reverse-proxied domain works, while a third-party page pointing its own name at the API is still refused. `--public-url` advertises an address and grants no trust, exactly as in DSH. `DSH_IDE_STRICT_LOCAL=1` restores the loopback-only boundary.
 - The tree follows the workspace of the session the panel belongs to (each request carries its session id); the fallback chain is `DSH_IDE_ROOT` → session cwd → `{"root": "..."}` in `ide-root.json` next to the package → DSH's own default workspace (`~/.dsh/storages/workspace.json`) → `process.cwd()`, first existing directory wins.
 - The recycle bin lives at `<workspace>/.dsh-ide-vscode/trash` by default (hidden from the tree) and can be redirected with `DSH_IDE_TRASH` or `trash` in `ide-root.json`.
 - No third-party runtime dependencies, no network access. MIT licensed.

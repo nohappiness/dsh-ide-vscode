@@ -16,10 +16,16 @@ const SANDBOX = path.resolve(process.env.DSH_IDE_ROOT || path.join(os.tmpdir(), 
 process.env.DSH_IDE_ROOT = SANDBOX
 await fs.mkdir(path.join(SANDBOX, 'workspace', 'tmp'), { recursive: true })
 await fs.writeFile(path.join(SANDBOX, 'README.md'), '# sandbox\n', 'utf8')
-const { routes, apply, iconKeyFor, parseIconDump, systemIcons } = await import('../lib/index.js')
+const { routes, apply, iconKeyFor, parseIconDump, systemIcons, rejectReason } = await import('../lib/index.js')
 
 const ROOT = SANDBOX
 const WORK = 'workspace/tmp/ide-smoke'
+
+/** This machine's first non-loopback IPv4 address, or undefined on a loopback-only box. */
+const LAN = Object.values(os.networkInterfaces())
+  .flat()
+  .map(entry => entry && entry.address)
+  .find(address => typeof address === 'string' && /^\d+\.\d+\.\d+\.\d+$/u.test(address) && !address.startsWith('127.'))
 
 /**
  * Session registry stub. The host half asks it for the requesting session's own working
@@ -41,12 +47,15 @@ function check(label, condition, detail) {
     failures.push(`${label}${detail === undefined ? '' : ` → ${detail}`}`)
 }
 
-function fakeRequest({ method = 'GET', url = '/', body, headers = {}, remoteAddress = '127.0.0.1' } = {}) {
+// Every request a browser makes carries the authority it was addressed to, so the
+// fixture sends one too; `omitHost` reproduces a raw client that sends none.
+function fakeRequest({ method = 'GET', url = '/', body, headers = {}, remoteAddress = '127.0.0.1', omitHost = false } = {}) {
   const chunks = body === undefined ? [] : [Buffer.from(body, 'utf8')]
+  const merged = omitHost ? { ...headers } : { host: '127.0.0.1:19387', ...headers }
   return {
     method,
     url,
-    headers,
+    headers: merged,
     socket: { remoteAddress },
     async *[Symbol.asyncIterator]() {
       for (const chunk of chunks)
@@ -141,7 +150,12 @@ try {
       callback({ sessions: SESSIONS })
       return () => {}
     },
-    webServer: { register: () => () => {} },
+    // The services the gate reads. `webStartup` mirrors what `dsh web` publishes:
+    // the bind address plus the authorities `--trusted-host` named.
+    get: name => ({
+      webStartup: { host: LAN, trustedHosts: ['ide.test'] },
+    })[name],
+    webServer: { register: () => () => {}, getOrigin: () => (LAN === undefined ? undefined : `http://${LAN}:3080`) },
   })
   check('apply registers every route', registered.length === routes.length, `${registered.length} of ${routes.length}`)
 
@@ -519,8 +533,122 @@ try {
   check('same-origin write → 200', response.status === 200, String(response.status))
   created.push(path.join(ROOT, WORK, 'same-origin.txt'))
 
-  response = await call(api('/read'), { query: q('README.md'), remoteAddress: '192.168.1.9' })
-  check('non-loopback → 403', response.status === 403, String(response.status))
+  // 11a. the gate checks the name instead of the socket.
+  response = await call(api('/read'), { query: q('README.md'), omitHost: true, remoteAddress: '192.168.1.9' })
+  check('request without a Host header → 403', response.status === 403, String(response.status))
+
+  // A loopback peer asking under a foreign name is the DNS-rebinding shape.
+  response = await call(api('/read'), { query: q('README.md'), headers: { host: 'evil.example' } })
+  check('foreign Host from a loopback peer → 403', response.status === 403, String(response.status))
+
+  // Direct LAN access: the stub host reports this machine's address as its bind
+  // literal, which is exactly what a browser dialing `http://<ip>:<port>` sends.
+  if (LAN !== undefined) {
+    response = await call(api('/read'), {
+      query: q('README.md'),
+      remoteAddress: '192.168.1.9',
+      headers: { host: `${LAN}:3080` },
+    })
+    check('LAN bind literal → 200', response.status === 200, `${LAN} → ${response.status}`)
+  }
+
+  // ...and the same through an authority the deployment declared with --trusted-host.
+  response = await call(api('/read'), {
+    query: q('README.md'),
+    remoteAddress: '10.0.0.5',
+    headers: { host: 'ide.test' },
+  })
+  check('--trusted-host authority → 200', response.status === 200, String(response.status))
+
+  // 11b. the rule itself, exercised without a socket tied to this test box.
+  const {
+    createTrustedHosts,
+    hostnameFromAuthority,
+    isLoopbackAddress,
+    matchesAuthority,
+    parseCmdlineHosts,
+  } = await import('../lib/trusted-hosts.js')
+  check('authority keeps only the name', hostnameFromAuthority('chat.example.com:8443') === 'chat.example.com', hostnameFromAuthority('chat.example.com:8443'))
+  check('authority reads a bracketed IPv6 literal', hostnameFromAuthority('[::1]:3080') === '::1', hostnameFromAuthority('[::1]:3080'))
+  check('authority reads a bare IPv6 literal', hostnameFromAuthority('::1') === '::1', hostnameFromAuthority('::1'))
+  check('127.0.0.0/8 is loopback', isLoopbackAddress('127.4.5.6') && !isLoopbackAddress('192.168.1.9'))
+  check('a port-less entry matches any port', matchesAuthority('chat.example.com', 'chat.example.com', '3080'))
+  check('a ported entry matches that port only', matchesAuthority('ops.example:8443', 'ops.example', '8443') && !matchesAuthority('ops.example:8443', 'ops.example', '9443'))
+  const parsed = parseCmdlineHosts(['web', '--host', '10.9.9.9', '--public-url=https://ide.example/', '--trusted-host', 'alt.example'])
+  check('cmdline flags are read', parsed.host === '10.9.9.9' && parsed.publicUrl === 'https://ide.example/' && parsed.trustedHosts.join(',') === 'alt.example', JSON.stringify(parsed))
+
+  const proxied = createTrustedHosts({
+    getService: name => ({
+      webStartup: { host: '192.168.9.9', trustedHosts: ['chat.example.com', 'ops.example:8443'] },
+    })[name],
+    getWebServer: () => ({ getOrigin: () => 'http://192.168.9.9:3080' }),
+    env: {},
+  })
+  const gate = options => rejectReason({
+    method: options.method ?? 'GET',
+    headers: options.headers ?? {},
+    socket: { remoteAddress: options.peer ?? '10.0.0.5' },
+  }, proxied)
+
+  check('proxied domain → allowed', gate({ headers: { host: 'chat.example.com' } }) === undefined, String(gate({ headers: { host: 'chat.example.com' } })))
+  check('proxied domain with :443 → allowed', gate({ headers: { host: 'chat.example.com:443' } }) === undefined)
+  check('a ported --trusted-host entry matches its port', gate({ headers: { host: 'ops.example:8443' } }) === undefined)
+  check('the same entry rejects another port', gate({ headers: { host: 'ops.example:9443' } }) === 403)
+  check('bound LAN address → allowed', gate({ headers: { host: '192.168.9.9:3080' } }) === undefined)
+  check('bound LAN address on any port → allowed', gate({ headers: { host: '192.168.9.9:9999' } }) === undefined)
+  check('loopback name from any peer → allowed', gate({ headers: { host: '127.0.0.1:3080' } }) === undefined)
+  check('unlisted name from a loopback peer → 403', gate({ peer: '127.0.0.1', headers: { host: 'evil.example' } }) === 403)
+  check('unlisted name from a proxy peer → 403', gate({ headers: { host: 'other.example' } }) === 403)
+  check('a missing Host is refused', gate({ headers: {} }) === 403)
+  check('a cross-site fetch is refused', gate({ headers: { host: 'chat.example.com', 'sec-fetch-site': 'cross-site' } }) === 403)
+  check('a same-origin Origin → allowed', gate({ headers: { host: 'chat.example.com', origin: 'https://chat.example.com' } }) === undefined)
+  check('a foreign Origin → 403', gate({ method: 'POST', headers: { host: 'chat.example.com', origin: 'https://evil.example' } }) === 403)
+
+  // `--public-url` says where the UI is advertised; it grants no trust, exactly
+  // like DSH's own fence.
+  const publicOnly = createTrustedHosts({
+    getService: name => ({ webStartup: { publicUrl: 'https://pub.example/', trustedHosts: [] } })[name],
+    getWebServer: () => undefined,
+    env: {},
+  })
+  check('--public-url alone grants no trust', publicOnly.allows('pub.example') === false)
+
+  const fromFlags = createTrustedHosts({
+    getService: name => (name === 'cmdlineArgs'
+      ? { get: () => ['web', '--host', '10.9.9.9', '--public-url=https://ide.example/', '--trusted-host', 'alt.example'] }
+      : undefined),
+    getWebServer: () => undefined,
+    env: {},
+  })
+  check('--trusted-host is trusted without webStartup', fromFlags.allows('alt.example'))
+  check('--host is the bind literal without webStartup', fromFlags.allows('10.9.9.9', '3080'))
+  check('--public-url is still not trusted', fromFlags.allows('ide.example') === false)
+  check('an unlisted name stays out', fromFlags.allows('random.example') === false)
+
+  const fromEnv = createTrustedHosts({
+    getService: () => undefined,
+    getWebServer: () => undefined,
+    env: { DSH_IDE_TRUSTED_HOSTS: 'ops.example:8443, 10.1.1.5' },
+  })
+  check('DSH_IDE_TRUSTED_HOSTS is trusted', fromEnv.allows('ops.example', '8443') && fromEnv.allows('10.1.1.5', '3080'))
+  check('a ported env entry keeps its port', fromEnv.allows('ops.example', '9443') === false)
+
+  const strict = createTrustedHosts({
+    getService: () => ({ webStartup: { host: '192.168.9.9', trustedHosts: ['chat.example.com'] } }),
+    getWebServer: () => ({ getOrigin: () => 'http://192.168.9.9:3080' }),
+    env: { DSH_IDE_STRICT_LOCAL: '1' },
+  })
+  check('strict mode reports itself', strict.strict === true)
+  check('strict mode ignores configured names', strict.allows('chat.example.com') === false && strict.allows('192.168.9.9') === false)
+  check('strict mode still answers loopback names', strict.allows('127.0.0.1'))
+  check('strict mode refuses a non-loopback peer', rejectReason(
+    { method: 'GET', headers: { host: '127.0.0.1:3080' }, socket: { remoteAddress: '10.0.0.5' } },
+    strict,
+  ) === 403)
+  check('strict mode still serves a loopback peer', rejectReason(
+    { method: 'GET', headers: { host: '127.0.0.1:3080' }, socket: { remoteAddress: '127.0.0.1' } },
+    strict,
+  ) === undefined)
 
   response = await call(api('/log'), {
     method: 'POST',
