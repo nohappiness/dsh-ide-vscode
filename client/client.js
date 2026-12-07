@@ -255,7 +255,7 @@ window.__ModuleLoader__.load({
 .hx-glyph{font-size:10px;opacity:.7}
 .hx-note{padding:4px 0 4px 12px;font-size:11.5px;color:var(--dsw-alias-label-secondary,#8a93a0)}
 .hx-note.err{color:var(--dsw-alias-state-error-primary,#ff6b6b)}
-.hx-main{display:flex;flex-direction:column;flex:1;min-width:0}
+.hx-main{display:flex;flex-direction:column;flex:1;min-width:0;min-height:0}
 .hx-bar{display:flex;align-items:center;gap:8px;height:30px;padding:0 8px 0 10px;border-bottom:1px solid var(--dsw-alias-border-l1,#2a2f36);font-size:12px}
 .hx-fname{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .hx-dot{width:7px;height:7px;border-radius:50%;background:var(--dsw-alias-state-warn-primary,#e0a000);flex:0 0 auto}

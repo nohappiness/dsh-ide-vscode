@@ -153,6 +153,14 @@ const ctx = {
 }
 mod.apply(ctx)
 
+const styleNode = html.find(node => node.id === 'dsh-ide-vscode-style')
+check('injects the panel stylesheet', typeof styleNode?.textContent === 'string', styleNode?.id)
+const mainRule = /\.hx-main\{([^}]*)\}/.exec(styleNode?.textContent ?? '')?.[1] ?? ''
+// Without min-height:0 a column flex item refuses to shrink below its content
+// (the line-number gutter), so the code area grows past the panel and no
+// scrollbar ever appears. See the 0.1.2 scroll fix.
+check('pane column may shrink below its content (code area can scroll)', /min-height:0(;|$)/.test(mainRule), mainRule)
+
 check('registers exactly one tab type', definitions.length === 1, String(definitions.length))
 const definition = definitions[0] ?? {}
 check('kind is ide-vscode', definition.kind === 'ide-vscode', String(definition.kind))
