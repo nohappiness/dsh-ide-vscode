@@ -221,6 +221,25 @@ window.__ModuleLoader__.load({
     // asking after that first empty answer and keep the icons we draw ourselves.
     let SHELL_ICON_PLATFORM = null
 
+    // What one opened tab was showing, keyed by `sessionId\0tabId`. The host
+    // unmounts a tab body as soon as its session stops being the one on screen
+    // (and when another tab takes the pane), so state kept inside the component
+    // alone would drop the open file, the expanded folders and unsaved edits on
+    // every session switch. This map is what the next mount restores from. It is
+    // deliberately in-memory: a page reload still starts clean, as it always did.
+    const PANEL_STATE = new Map()
+    const PANEL_STATE_LIMIT = 24
+
+    /** Cached listings minus entries whose request died with the previous mount. */
+    function restoreListings(saved) {
+      const out = {}
+      for (const [rel, node] of Object.entries(saved ?? {})) {
+        if (node && node.state !== 'loading')
+          out[rel] = node
+      }
+      return out
+    }
+
     /** `"notes.TXT"` → `".txt"`; anything without a plain extension → `''`. */
     function fileIconKey(name) {
       const base = String(name ?? '').split('/').pop().toLowerCase()
@@ -899,11 +918,18 @@ window.__ModuleLoader__.load({
       const api = useCallback(url => getJson(scoped(url)), [scoped])
       const apiPost = useCallback((path, body) => postJson(path, body, sessionRef.current), [])
 
-      const [root, setRoot] = useState('')
-      const [listings, setListings] = useState({})
-      const [expanded, setExpanded] = useState({})
-      const [selected, setSelected] = useState('')
-      const [file, setFile] = useState(null)
+      // Identity this body restores against. A tab with no id has nothing to
+      // remember (the offline test seam is the only caller like that), so it
+      // simply starts empty.
+      const tabId = firstString(info?.tab?.id, info?.tabId, props?.tabId)
+      const stateKey = tabId === '' ? '' : `${sessionId || ''}\u0000${tabId}`
+      const restored = stateKey === '' ? undefined : PANEL_STATE.get(stateKey)
+
+      const [root, setRoot] = useState(restored?.root ?? '')
+      const [listings, setListings] = useState(() => restoreListings(restored?.listings))
+      const [expanded, setExpanded] = useState(restored?.expanded ?? {})
+      const [selected, setSelected] = useState(restored?.selected ?? '')
+      const [file, setFile] = useState(restored?.file && !restored.file.loading ? restored.file : null)
       const [menu, setMenu] = useState(null)
       const [dialog, setDialog] = useState(null)
       const [toast, setToast] = useState(null)
@@ -916,6 +942,41 @@ window.__ModuleLoader__.load({
       // seen yet, then render <img> for the rows that got one. `iconTick` only exists
       // to make the rows re-render when an answer lands.
       const [iconTick, setIconTick] = useState(0)
+
+      // Snapshot this tab after every change so the next mount can put it back.
+      // A file still being fetched is a placeholder, not a state worth restoring:
+      // keep the previous settled snapshot instead of caching a spinner.
+      const saveKeyRef = useRef(stateKey)
+      saveKeyRef.current = stateKey
+      useEffect(() => {
+        const key = saveKeyRef.current
+        if (key === '')
+          return
+        const previous = PANEL_STATE.get(key)
+        if (file !== null && file.loading && previous !== undefined)
+          return
+        PANEL_STATE.delete(key)
+        PANEL_STATE.set(key, { root, listings, expanded, selected, file })
+        while (PANEL_STATE.size > PANEL_STATE_LIMIT)
+          PANEL_STATE.delete(PANEL_STATE.keys().next().value)
+      }, [root, listings, expanded, selected, file])
+
+      // The host discards a body rather than re-pointing it, so this normally
+      // does nothing. If a mounted body ever is handed another tab, adopt that
+      // tab's snapshot instead of leaving the previous file on screen.
+      const adoptedKeyRef = useRef(stateKey)
+      useEffect(() => {
+        if (adoptedKeyRef.current === stateKey)
+          return
+        adoptedKeyRef.current = stateKey
+        const next = stateKey === '' ? undefined : PANEL_STATE.get(stateKey)
+        setRoot(next?.root ?? '')
+        setListings(restoreListings(next?.listings))
+        setExpanded(next?.expanded ?? {})
+        setSelected(next?.selected ?? '')
+        setFile(next?.file && !next.file.loading ? next.file : null)
+      }, [stateKey])
+
       useEffect(() => {
         // Windows only: once the host has said it runs somewhere else, stop asking.
         if (SHELL_ICON_PLATFORM !== null && SHELL_ICON_PLATFORM !== 'win32')

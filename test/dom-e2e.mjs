@@ -444,6 +444,27 @@ try {
   check('pasting a path selects the folder', rowNamed('nest')?.className.includes('sel'), rowNamed('nest')?.className)
   check('pasting a path says where it landed', (container.querySelector('.hx-toast')?.textContent ?? '').includes('deep/nest'), container.querySelector('.hx-toast')?.textContent)
 
+  // A session switch unmounts the tab body (the host only mounts the session on
+  // screen); mounting the same tab again must put back what it was showing.
+  const beforeSwitch = {
+    name: container.querySelector('.hx-fname')?.textContent,
+    text: container.querySelector('.hx-ta')?.value,
+  }
+  await act(async () => { root.unmount() })
+  check('unmount empties the body', container.querySelector('.hx-root') === null)
+  const remount = ReactDOMClient.createRoot(container)
+  await act(async () => {
+    remount.render(h(Body, { useTabInfo: () => ({ tab: { id: 'tab-1', navigation: {} } }) }))
+  })
+  await flush(400)
+  check(
+    'remounting the same tab restores the open file',
+    container.querySelector('.hx-fname')?.textContent === beforeSwitch.name && container.querySelector('.hx-ta')?.value === beforeSwitch.text,
+    JSON.stringify({ name: beforeSwitch.name, after: container.querySelector('.hx-fname')?.textContent }),
+  )
+  check('remounting the same tab restores the expanded folders', !!rowNamed('nest'), rows().map(row => row.querySelector('.hx-name')?.textContent).join(','))
+  await act(async () => { remount.unmount() })
+
   // guide-card open (a tab with no address) mounts fresh and starts empty
   const guideContainer = window.document.createElement('div')
   window.document.body.appendChild(guideContainer)
