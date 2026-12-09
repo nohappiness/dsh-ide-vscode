@@ -240,6 +240,22 @@ window.__ModuleLoader__.load({
       return out
     }
 
+    /** Two listings describe the same directory: same names, kinds, sizes and mtimes. */
+    function sameEntries(left, right) {
+      if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length)
+        return false
+      for (let index = 0; index < left.length; index += 1) {
+        const a = left[index]
+        const b = right[index]
+        if (!a || !b)
+          return false
+        if (a.name !== b.name || a.dir !== b.dir || a.size !== b.size
+          || a.mtimeMs !== b.mtimeMs || a.rel !== b.rel)
+          return false
+      }
+      return true
+    }
+
     /** `"notes.TXT"` → `".txt"`; anything without a plain extension → `''`. */
     function fileIconKey(name) {
       const base = String(name ?? '').split('/').pop().toLowerCase()
@@ -1042,16 +1058,74 @@ window.__ModuleLoader__.load({
         window.setTimeout(() => setToast(current => (current && current.text === text ? null : current)), 2600)
       }, [])
 
-      const loadDir = useCallback(async (rel) => {
-        setListings(prev => ({ ...prev, [rel]: { state: 'loading' } }))
+      /**
+       * Read one directory from disk. A quiet read leaves what is on screen
+       * alone until the answer lands (no「读取中」flash) and keeps the old
+       * entries when the request dies, so a background refresh never blanks the
+       * tree. An answer identical to what is on screen is dropped, so React does
+       * not re-render a directory that did not change.
+       */
+      const loadDir = useCallback(async (rel, quiet) => {
+        if (!quiet)
+          setListings(prev => ({ ...prev, [rel]: { state: 'loading' } }))
         try {
           const payload = await api(`${API}/list?path=${encodeURIComponent(rel)}`)
-          setListings(prev => ({ ...prev, [rel]: { state: 'ready', entries: payload.entries || [] } }))
+          const entries = payload.entries || []
+          setListings((prev) => {
+            const current = prev[rel]
+            if (quiet && current && current.state === 'ready' && sameEntries(current.entries, entries))
+              return prev
+            return { ...prev, [rel]: { state: 'ready', entries } }
+          })
         }
         catch (error) {
+          if (quiet)
+            return
           setListings(prev => ({ ...prev, [rel]: { state: 'error', error: String((error && error.message) || error) } }))
         }
       }, [])
+
+      // The tree on screen, readable from callbacks that must not be rebuilt
+      // every time a directory is read.
+      const listingsRef = useRef({})
+      listingsRef.current = listings
+
+      /**
+       * Read the root plus every folder currently on screen. The old refresh
+       * button only re-read the root, so a change inside an expanded folder
+       * stayed invisible — which is exactly where an agent-written file lands.
+       */
+      const refreshTree = useCallback((quiet) => {
+        const rels = new Set([''])
+        for (const [rel, node] of Object.entries(listingsRef.current)) {
+          if (node && node.state === 'ready')
+            rels.add(rel)
+        }
+        for (const rel of rels)
+          loadDir(rel, quiet).catch(() => {})
+      }, [loadDir])
+
+      // Coming back to the window is when the tree is most likely stale: the
+      // agent wrote files while the panel was in the background. Both events
+      // fire for one switch, so they share one debounce window.
+      const lastWakeRef = useRef(0)
+      useEffect(() => {
+        const onWake = () => {
+          if (window.document.visibilityState === 'hidden')
+            return
+          const now = Date.now()
+          if (now - lastWakeRef.current < 800)
+            return
+          lastWakeRef.current = now
+          refreshTree(true)
+        }
+        window.document.addEventListener('visibilitychange', onWake)
+        window.addEventListener('focus', onWake)
+        return () => {
+          window.document.removeEventListener('visibilitychange', onWake)
+          window.removeEventListener('focus', onWake)
+        }
+      }, [refreshTree])
 
       useEffect(() => {
         let alive = true
@@ -1455,11 +1529,11 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         if (typeof tab.actions?.bindCommands === 'function') {
           try {
-            tab.actions.bindCommands({ refresh: () => loadDir('') })
+            tab.actions.bindCommands({ refresh: () => refreshTree(false) })
           }
           catch {}
         }
-      }, [tab, loadDir])
+      }, [tab, refreshTree])
 
       // 空白处右键时用来当「新建目标目录」：选中项是文件就落到它所在目录，是目录就用它本身。
       const selectedDir = useMemo(() => {
@@ -1562,8 +1636,8 @@ window.__ModuleLoader__.load({
             }, ic(P.IconPlusOutlineRegular, 13)),
             h('button', {
               className: 'hx-ico',
-              title: '刷新根目录',
-              onClick: () => loadDir(''),
+              title: '刷新目录树（根目录 + 已展开的文件夹）',
+              onClick: () => refreshTree(false),
             }, ic(P.IconRefreshOutlineRegular, 13)),
           ),
           h(

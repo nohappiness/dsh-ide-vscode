@@ -476,6 +476,43 @@ try {
   check('address-less open shows the empty editor', !!guideContainer.querySelector('.hx-empty'), guideContainer.querySelector('.hx-main')?.textContent?.slice(0, 80))
   await act(async () => { guideRoot.unmount() })
   guideContainer.remove()
+
+  // Refresh: the tree must be re-read from disk for the folders on screen, not
+  // just the root — that is where an agent-written file lands — and waking the
+  // window must do the same without a click.
+  const refreshContainer = window.document.createElement('div')
+  window.document.body.appendChild(refreshContainer)
+  const refreshRoot = ReactDOMClient.createRoot(refreshContainer)
+  const refreshRow = name => Array.from(refreshContainer.querySelectorAll('.hx-row'))
+    .find(row => row.querySelector('.hx-name')?.textContent === name)
+  await act(async () => {
+    refreshRoot.render(h(Body, { useTabInfo: () => ({ tab: { id: 'tab-refresh' } }) }))
+  })
+  await flush(300)
+  await click(refreshRow('docs'))
+  await flush(250)
+  check('refresh case: docs is expanded', !!refreshRow('note.txt'), Array.from(refreshContainer.querySelectorAll('.hx-name')).map(node => node.textContent).join(','))
+
+  // Files written behind the panel's back (the agent's usual way in).
+  await fs.writeFile(path.join(SANDBOX, 'docs', 'from-disk.txt'), 'x\n', 'utf8')
+  await fs.writeFile(path.join(SANDBOX, 'root-disk.txt'), 'x\n', 'utf8')
+  check('a file written to disk is not in the tree yet', !refreshRow('from-disk.txt'))
+  const refreshButton = Array.from(refreshContainer.querySelectorAll('.hx-side-head .hx-ico'))
+    .find(node => (node.getAttribute('title') ?? '').includes('刷新'))
+  check('the refresh button is in the tree header', !!refreshButton, Array.from(refreshContainer.querySelectorAll('.hx-side-head .hx-ico')).map(node => node.getAttribute('title')).join(' | '))
+  if (refreshButton)
+    await click(refreshButton)
+  await flush(350)
+  check('the refresh button re-reads the root', !!refreshRow('root-disk.txt'), Array.from(refreshContainer.querySelectorAll('.hx-name')).map(node => node.textContent).join(','))
+  check('the refresh button re-reads an expanded folder', !!refreshRow('from-disk.txt'), Array.from(refreshContainer.querySelectorAll('.hx-name')).map(node => node.textContent).join(','))
+
+  // Coming back to the window: same re-read, no click.
+  await fs.writeFile(path.join(SANDBOX, 'docs', 'wake-disk.txt'), 'x\n', 'utf8')
+  await act(async () => { window.dispatchEvent(new window.Event('focus')) })
+  await flush(400)
+  check('waking the window re-reads an expanded folder', !!refreshRow('wake-disk.txt'), Array.from(refreshContainer.querySelectorAll('.hx-name')).map(node => node.textContent).join(','))
+  await act(async () => { refreshRoot.unmount() })
+  refreshContainer.remove()
 }
 catch (error) {
   failures.push(`unexpected throw: ${error?.stack ?? error}`)
